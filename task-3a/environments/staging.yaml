@@ -1,0 +1,4 @@
+---
+namespace: staging
+repository: event-service
+tag: staging

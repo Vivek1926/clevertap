@@ -1,0 +1,129 @@
+name: Staging Pipeline
+
+# Builds and pushes the image that production later promotes (same tag in GitOps).
+on:
+  push:
+    branches:
+      - staging
+    # Avoid re-running when the only change is a GitOps manifest bump (monorepo).
+    paths-ignore:
+      - 'staging/**'
+      - 'production/**'
+  workflow_dispatch:
+
+# Serialize deploys: rapid commits queue instead of racing on the same GitOps file.
+concurrency:
+  group: staging-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: event-service
+  GITOPS_REPO: github.com/org/gitops-repo.git
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+
+    # Break feedback loop when this job's GitOps commit lands on the same branch.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       !contains(github.event.head_commit.message, '[skip ci]') &&
+       github.actor != 'github-actions[bot]')
+
+    permissions:
+      id-token: write
+      contents: write
+
+    steps:
+      - name: Checkout Application Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Dependencies
+        run: npm install
+
+      - name: Run Lint
+        run: npm run lint
+
+      - name: Run Unit Tests
+        run: npm test
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-actions-role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker Image
+        run: |
+          docker build -t $ECR_REPOSITORY:${{ github.sha }} .
+
+      - name: Run Trivy Scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          exit-code: 1
+
+      - name: Tag and Push Image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          ECR_REGISTRY: 123456789012.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+        run: |
+          docker tag $ECR_REPOSITORY:$IMAGE_TAG \
+            $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+      - name: Clone GitOps Repo
+        run: |
+          git clone --branch staging https://${{ secrets.GITOPS_TOKEN }}@${{ env.GITOPS_REPO }} gitops-repo
+
+      - name: Update Staging Image Tag
+        id: gitops
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          cd gitops-repo
+
+          VALUES_FILE=staging/event-service/values.yaml
+          CURRENT_TAG=$(grep -E '^\s*tag:' "$VALUES_FILE" \
+            | head -1 \
+            | sed -E 's/.*tag:\s*"?([^"#]+)"?.*/\1/' \
+            | tr -d ' ')
+
+          if [ "$CURRENT_TAG" = "$IMAGE_TAG" ]; then
+            echo "GitOps tag already at $IMAGE_TAG; skipping commit"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          sed -i "s/tag:.*/tag: \"${IMAGE_TAG}\"/" "$VALUES_FILE"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and Push Changes
+        if: steps.gitops.outputs.changed == 'true'
+        run: |
+          cd gitops-repo
+
+          git config user.email "ci@company.com"
+          git config user.name "github-actions"
+
+          git pull --rebase origin staging
+
+          git add .
+          git commit -m "Update staging image to ${{ github.sha }} [skip ci]"
+          git push origin staging
+
+      - name: Run Smoke Tests
+        run: |
+          ./smoke-test.sh

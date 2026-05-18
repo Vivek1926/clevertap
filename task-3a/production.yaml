@@ -1,0 +1,90 @@
+name: Production Promotion
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - 'staging/**'
+      - 'production/**'
+  workflow_dispatch:
+
+concurrency:
+  group: production-promote-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GITOPS_REPO: github.com/org/gitops-repo.git
+
+jobs:
+  promote-production:
+    runs-on: ubuntu-latest
+
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       !contains(github.event.head_commit.message, '[skip ci]') &&
+       github.actor != 'github-actions[bot]')
+
+    environment: production
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Clone GitOps Repo
+        run: |
+          git clone --branch master https://${{ secrets.GITOPS_TOKEN }}@${{ env.GITOPS_REPO }} gitops-repo
+
+      - name: Read Staging Image Tag
+        id: staging
+        run: |
+          cd gitops-repo
+
+          STAGING_TAG=$(grep -E '^\s*tag:' staging/event-service/values.yaml \
+            | head -1 \
+            | sed -E 's/.*tag:\s*"?([^"#]+)"?.*/\1/' \
+            | tr -d ' ')
+
+          if [ -z "$STAGING_TAG" ]; then
+            echo "No image tag found in staging/event-service/values.yaml"
+            exit 1
+          fi
+
+          echo "image_tag=$STAGING_TAG" >> "$GITHUB_OUTPUT"
+          echo "Promoting tested image tag: $STAGING_TAG"
+
+      - name: Update Production Image Tag
+        id: gitops
+        run: |
+          cd gitops-repo
+
+          VALUES_FILE=production/event-service/values.yaml
+          IMAGE_TAG=${{ steps.staging.outputs.image_tag }}
+          CURRENT_TAG=$(grep -E '^\s*tag:' "$VALUES_FILE" \
+            | head -1 \
+            | sed -E 's/.*tag:\s*"?([^"#]+)"?.*/\1/' \
+            | tr -d ' ')
+
+          if [ "$CURRENT_TAG" = "$IMAGE_TAG" ]; then
+            echo "Production already at $IMAGE_TAG; skipping commit"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          sed -i "s/tag:.*/tag: \"${IMAGE_TAG}\"/" "$VALUES_FILE"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and Push Production Changes
+        if: steps.gitops.outputs.changed == 'true'
+        run: |
+          cd gitops-repo
+
+          git config user.email "ci@company.com"
+          git config user.name "github-actions"
+
+          git pull --rebase origin master
+
+          git add .
+          git commit -m "Promote production image to ${{ steps.staging.outputs.image_tag }} [skip ci]"
+          git push origin master
